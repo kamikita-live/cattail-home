@@ -1,13 +1,52 @@
 import {stores,productLink,destinations} from './shops.js';
 import {compute,stages,day} from './rules.js';
+import {catalog} from './purchase-catalog.js';
 const $=s=>document.querySelector(s);
 const main=$('#main'),modal=$('#modal');
 modal.addEventListener('close',()=>{if(!modal.open)modal.replaceChildren()});
 let data,view,page=location.hash==='#market'?'market':'home',selected=[],filters={},timer;
 let checking=null;
 const updateLabel='更新价格';
+const pendingPicks=new Map();
+let picker=null,opening=false;
+function hidePicker(){
+ picker?.dispose();picker=null;document.querySelector('#new-purchase')?.remove();
+ if(location.hash==='#new')history.replaceState(null,'',location.pathname+location.search+(page==='market'?'#market':''));
+}
+async function openPicker(){
+ if(!data||picker||opening)return;
+ const sessionAtOpen=authKey;
+ opening=true;
+ try{
+  const {mountPicker}=await import('./purchase.js');
+  if(!data||authKey!==sessionAtOpen)return;
+  const exit=()=>{hidePicker();if(data)render()};
+  const commit=async (items,progress)=>{
+   const {saveDrafts}=await import('./purchase-save.js');
+   const guardedApi=(...args)=>{
+    if(!data||authKey!==sessionAtOpen)throw Error('请重新登录');
+    return api(...args);
+   };
+   const {ids,updated}=await saveDrafts(items,guardedApi,progress);
+   if(!data||authKey!==sessionAtOpen)return;
+   pendingPicks.clear();hidePicker();filters={};page='home';
+   history.replaceState(null,'',location.pathname+location.search);
+   reload(updated);window.scrollTo(0,0);
+   notify('已保存 '+ids.length+' 项采购需求');
+   if(ids.length===1)detail(ids[0]);
+  };
+  picker=await mountPicker({drafts:pendingPicks,exit,commit});
+  if(!data||authKey!==sessionAtOpen)hidePicker();
+ }catch(e){hidePicker();if(data)notify('未能打开新增采购，请刷新重试。'+e.message)}
+ finally{opening=false}
+}
+function guideOf(product){
+ if(!product)return;
+ const jd=data.links.find(l=>l.productId===product.id&&l.store==='京东');
+ return jd&&catalog.find(p=>'https://item.jd.com/'+p.sku+'.html'===jd.url);
+}
 document.addEventListener('visibilitychange',async()=>{
-  if(!document.hidden&&data&&!modal.open&&Date.now()-data.now>30000)try{await refresh()}catch{}
+  if(!document.hidden&&data&&!picker&&!modal.open&&Date.now()-data.now>30000)try{await refresh()}catch{}
 });
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const yuan=x=>x==null?'—':'¥'+(x/100).toLocaleString('zh-CN',{minimumFractionDigits:x%100?2:0,maximumFractionDigits:2});
@@ -61,6 +100,7 @@ function notify(text){
 }
 let authKey='',expiry=0,lockTimer;
 function lock(reason=''){
+  pendingPicks.clear();if(picker||opening)hidePicker();
   clearTimeout(lockTimer);authKey='';expiry=0;data=null;view=null;selected=[];filters={};
   if(modal.open)modal.close();
   modal.replaceChildren();$('#toast').hidden=true;
@@ -87,7 +127,7 @@ function lock(reason=''){
         const state=await api('state');
         gate.remove();document.body.classList.remove('locked');
         lockTimer=setTimeout(()=>lock('登录已过期，请重新登录'),Math.max(1000,expiry-state.now));
-        reload(state);window.scrollTo(0,0);
+        reload(state);window.scrollTo(0,0);if(location.hash==='#new')await openPicker();
       }catch(error){
         authKey='';input.value='';$('#error').textContent=error.message;input.focus();
       }finally{btn.disabled=false;btn.textContent='登录'}
@@ -111,7 +151,7 @@ async function api(path,body){
   return result;
 }
 const pages={home:['采购总览','home'],market:['三平台比价','compare'],library:['商品库','box'],budget:['预算管理','cash'],plan:['采购顺序','steps'],alerts:['价格提醒','bell'],avoid:['不买清单','ban'],sync:['数据同步','refresh']};
-window.addEventListener('hashchange',()=>{if(data)go(location.hash==='#market'?'market':'home')});
+window.addEventListener('hashchange',()=>{if(!data||picker?.busy)return;if(location.hash==='#new'){openPicker();return}hidePicker();go(location.hash==='#market'?'market':'home')});
 const getN=id=>view.needs.find(n=>n.id===+id);
 const getP=id=>view.needs.flatMap(n=>n.products).find(p=>p.id===+id);
 function reload(state){
@@ -135,7 +175,7 @@ function render(){
   <div class="railend">${btn('导出 CSV','csv','plain','down')}${btn('打印当前页','print','plain','steps')}${authKey?btn('退出登录','signOut','plain','lock'):''}</div>`;
   $('#mobile').innerHTML=nav.slice(0,4).join('')+btn('更多','more','', 'steps');
   $('#top').innerHTML=`<div><h1>${pages[page][0]}</h1><span class="date">${icon('calendar',15)}${stamp(data.now).slice(0,10).replace('-',' 年 ').replace('-',' 月 ')} 日</span></div>
-  <div class="actions">${btn(updateLabel,'syncNow','soft','refresh')}${btn('新增采购','need','primary','plus')}</div>`;
+  <div class="actions">${btn(updateLabel,'syncNow','soft','refresh')}${btn('新增采购'+(pendingPicks.size?' ('+pendingPicks.size+')':''),'need','primary','plus')}</div>`;
   main.innerHTML=({home:homePage,market:marketPage,library:libraryPage,budget:budgetPage,plan:planPage,alerts:alertPage,avoid:avoidPage,sync:syncPage})[page]();
   if(page==='library')showLibrary();
 }
@@ -151,7 +191,8 @@ const totals=()=>{
   </div></section>${over?`<div class="warn">预计支出超出可用预算 ${yuan(view.projected-view.available)}，请检查分类预算。${more('查看预算','page:budget')}</div>`:''}`;
 };
 function row(n){
-  const pick=n.products.find(p=>marketItem(p)),guide=publicPrice(pick);
+  const pick=n.products.find(p=>marketItem(p))||n.products.find(p=>guideOf(p));
+  const saved=guideOf(pick),guide=publicPrice(pick)||(!marketItem(pick)&&saved?{price:saved.price*n.qty,kind:'指南参考',store:'京东指南'}:null);
   const cost=n.paid??n.best?.total??guide?.price;
   return `<button type="button" class="row" data-action="detail:${n.id}">
   ${art(n)}<div class="grow rowModel"><b>${esc(n.name)}</b><small>${pick?esc(pick.brand+' '+pick.model):esc(n.room)+' · '+n.stage}</small></div>
@@ -164,7 +205,7 @@ function homePage(){
   const due=view.todo.filter(n=>n.due&&n.due.slice(0,7)<=month).sort((a,b)=>a.due.localeCompare(b.due));
   return (marketHero()||totals())+`<section class="metrics">${metrics.map(([text,count,sym,act],i)=>`<button data-action="list:${act}"><span class="pic tone${[0,2,1,3][i]}">${icon(sym,22)}</span><span>${text}<b>${count}<small> 项</small></b></span></button>`).join('')}</section>
   <div class="columns"><div class="stack">
-  <section class="card">${title('待购清单',more('三平台比价','page:market'))}${view.todo.slice(0,8).map(row).join('')||empty('暂无待购项目')}</section>
+  <section class="card">${title('待购清单',more('三平台比价','page:market'))}${view.todo.map(row).join('')||empty('暂无待购项目')}</section>
   <section class="card">${title('本月需定',more('采购顺序','page:plan'))}${due.length?due.map(n=>btn(esc(n.name)+' · '+n.due,'detail:'+n.id,'soft')).join(' '):empty('本月暂无到期项，可在采购项中设置决定日期。')}</section></div>
   <div class="stack"><section class="card rooms">${title('我家的尺寸',more('详情','rooms'))}
   <div class="roomIntro">${esc(data.floorPlan?.size)} <span>${esc(data.floorPlan?.layout)}</span></div>
@@ -263,11 +304,16 @@ function confirmed(p,store){
 }
 function guideNotes(p){
   const i=marketItem(p);
-  if(!i)return '';
+  if(!i){
+    const g=guideOf(p);
+    if(!g)return '';
+    return `<p class="fitNote">${esc(p.note)}</p><small class="source"><a href="${esc(g.source)}" target="_blank" rel="noopener noreferrer">京东选购指南 ↗</a> · 参考单价 ${yuan(g.price)} · 未加入定时查价</small>`;
+  }
   const s=i.stores[0];
   return `<p class="fitNote">${esc(p.note)}</p><small class="source"><a href="${esc(i.guide)}" target="_blank" rel="noopener noreferrer">京东选购指南 ↗</a>${s.published?' · 原文更新 '+stamp(s.published).slice(0,10):''}${s.asOf?' · 读价 '+short(s.asOf):''}</small>`;
 }
 function marketPage(){
+  const other=view.todo.flatMap(n=>n.products.filter(p=>!marketItem(p)&&guideOf(p)).map(p=>[n,p]));
   const items=data.market?.items||[];
   const run=data.market?.runs[0];
   return `<section class="card overview">
@@ -284,7 +330,7 @@ function marketPage(){
       <p>${esc(p.spec)}</p>${guideNotes(p)}
       <div class="marketFoot"><div class="heading wrap"><b>${q?'已核实到手 '+yuan(q.total)+' · '+esc(q.platform):'武汉到手价待核实'}</b>${btn('录报价','quote:'+p.id,'link','plus')}</div>
       ${shopping(n,p)}</div></section>`;
-  }).join('')||empty('暂无跟踪中的待购型号')}</div>`;
+  }).join('')||empty('暂无跟踪中的待购型号')}</div>${other.length?'<section class="card"><h2>自选商品 · '+other.length+' 款</h2><p>可打开平台核价，以下商品尚未接入定时查价。</p><div class="models">'+other.map(([n,p])=>modelCard(n,p)).join('')+'</div></section>':''}`;
 }
 function shopping(n,p){
   const m=marketItem(p);
@@ -545,7 +591,7 @@ document.addEventListener('click',async e=>{
     switch(op){
       case 'page':filters={};go(id);break;
       case 'list':filters={state:({todo:'待购',bought:'已购',pending:'待核实'})[id]};go(id==='alerts'?'alerts':'library');break;
-      case 'need':needForm(id);break;
+      case 'need':if(id)needForm(id);else await openPicker();break;
       case 'bought':needForm(id,true);break;
       case 'product':productForm(id,second);break;
       case 'model':model(id);break;
@@ -576,7 +622,7 @@ document.addEventListener('click',async e=>{
 });
 window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
 setInterval(async()=>{
-  if(!data||document.hidden||modal.open||document.activeElement.closest('#filters'))return;
+  if(!data||document.hidden||picker||opening||modal.open||document.activeElement.closest('#filters'))return;
   try{
     const next=await api('state');
     if(!data||next.runs[0]?.finished!==data.runs[0]?.finished||next.quotes.length!==data.quotes.length||next.now-data.now>=60000)reload(next);
