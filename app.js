@@ -191,8 +191,11 @@ const totals=()=>{
   </div></section>${over?`<div class="warn">预计支出超出可用预算 ${yuan(view.projected-view.available)}，请检查分类预算。${more('查看预算','page:budget')}</div>`:''}`;
 };
 function row(n){
-  const pick=n.products.find(p=>marketItem(p))||n.products.find(p=>guideOf(p));
-  const saved=guideOf(pick),guide=publicPrice(pick)||(!marketItem(pick)&&saved?{price:saved.price*n.qty,kind:'指南参考',store:'京东指南'}:null);
+  const options=n.products.map(p=>({p,price:publicPrice(p)})).filter(o=>o.price?.price)
+    .sort((a,b)=>Number(a.price.old)-Number(b.price.old)||a.price.price-b.price.price);
+  const pick=options[0]?.p||n.products.find(p=>marketItem(p))||n.products.find(p=>guideOf(p));
+  const saved=guideOf(pick),current=publicPrice(pick);
+  const guide=current?{...current,price:current.price*n.qty}:saved&&!marketItem(pick)?.stores.some(s=>s.checked)?{price:saved.price*n.qty,kind:'指南参考',store:'选购指南'}:null;
   const cost=n.paid??n.best?.total??guide?.price;
   return `<button type="button" class="row" data-action="detail:${n.id}">
   ${art(n)}<div class="grow rowModel"><b>${esc(n.name)}</b><small>${pick?esc(pick.brand+' '+pick.model):esc(n.room)+' · '+n.stage}</small></div>
@@ -224,7 +227,7 @@ function syncInfo(){
 }
 function syncPage(){
   if(data.market)return `<section class="card">${title('公开价格检查',btn('更新价格','syncNow','primary','refresh'))}${syncInfo()}
-  <p>下次计划 ${stamp(data.next)} · 北京时间</p>
+  <p>下次计划 ${stamp(data.next)} · 北京时间 · ${data.market.items.length} 款待购商品</p>
   <p>GitHub Actions 每天两次调用腾讯云，整点排队可能延迟。每个时段仅运行一次，打开清单或点更新可补查本时段。成功读取指南时显示原文日期，未读取到同款标价时保留上次结果。</p>
   <p>京东、淘宝、拼多多仅核对公开可见的同款人民币价格。当前未接入账户结算接口，武汉运装、优惠与补贴以购买页为准。</p></section>
   <section class="card">${title('检查记录')}${data.market.runs.map(r=>`<div class="log"><b>${stamp(r.started)} · ${r.finished?'已结束':data.now-r.started>90000?'待重试':'检查中'}</b><p>${esc(r.summary)}</p></div>`).join('')||empty('暂无检查记录')}</section>`;
@@ -290,14 +293,20 @@ function publicPrice(p){
 }
 function marketHero(){
   const items=data.market?.items||[];
-  const current=items.filter(i=>i.stores[0].price&&!i.stores[0].old);
+  const byNeed=new Map();
+  for(const i of items){
+    const jd=i.stores[0];
+    if(!jd.price||jd.old)continue;
+    if(!byNeed.has(i.needId)||jd.price<byNeed.get(i.needId).stores[0].price)byNeed.set(i.needId,i);
+  }
+  const current=[...byNeed.values()];
   if(!current.length||data.settings.budget!=null||page!=='home')return '';
   const total=current.reduce((s,v)=>s+v.stores[0].price*getN(v.needId).qty,0);
   return `<section class="hero marketHero"><div class="heroInfo">
     <div class="inline">京东参考合计 ${btn('设置预算','editBudget','edit','edit')}</div>
     <strong>${yuan(total)}</strong>
-    <div class="numbers"><div>武汉待核价<b>${items.filter(m=>!confirmed(getP(m.productId))).length} 项</b></div><div>参考价覆盖<b>${current.length} / ${items.length} 项</b></div><div>三平台<b>${more('去比价','page:market')}</b></div></div>
-    <small>按清单数量汇总，未含运装费或优惠</small></div></section>`;
+    <div class="numbers"><div>武汉待核价<b>${view.todo.filter(n=>!n.products.some(p=>confirmed(p))).length} 项</b></div><div>参考价覆盖<b>${current.length} / ${view.todo.length} 项</b></div><div>三平台<b>${more('去比价','page:market')}</b></div></div>
+    <small>同项多款取最低参考价，未含运装费或优惠</small></div></section>`;
 }
 function confirmed(p,store){
   return p.current.find(q=>(!store||store===q.platform)&&q.trust==='已核实'&&data.now-q.observed<=2*day);
@@ -307,30 +316,36 @@ function guideNotes(p){
   if(!i){
     const g=guideOf(p);
     if(!g)return '';
-    return `<p class="fitNote">${esc(p.note)}</p><small class="source"><a href="${esc(g.source)}" target="_blank" rel="noopener noreferrer">京东选购指南 ↗</a> · 参考单价 ${yuan(g.price)} · 未加入定时查价</small>`;
+    return `<p class="fitNote">${esc(p.note)}</p><small class="source"><a href="${esc(g.source)}" target="_blank" rel="noopener noreferrer">京东选购指南 ↗</a> · 参考单价 ${yuan(g.price)} · 本款暂未跟踪</small>`;
   }
+  const times=i.stores.map(o=>o.checked||0),last=Math.max(...times);
   const s=i.stores[0];
-  return `<p class="fitNote">${esc(p.note)}</p><small class="source"><a href="${esc(i.guide)}" target="_blank" rel="noopener noreferrer">京东选购指南 ↗</a>${s.published?' · 原文更新 '+stamp(s.published).slice(0,10):''}${s.asOf?' · 读价 '+short(s.asOf):''}</small>`;
+  const source=i.guide?`<a href="${esc(i.guide)}" target="_blank" rel="noopener noreferrer">京东选购指南 ↗</a>${s.published?' · 原文更新 '+stamp(s.published).slice(0,10):''} · `:'';
+  const next=last?'本款最近检查 '+short(last):'已加入自动比价 · 下次 '+short(data.market.next);
+  const note=i.selected?p.note.replace(/ 京东指南参考价 ¥[\d.]+(?:（[\d-]+）)?，到手价待核实。$/,''):p.note;
+  return `<p class="fitNote">${esc(note)}</p><small class="source">${source}${next}${s.asOf?' · 京东读价 '+short(s.asOf):''}</small>`;
 }
 function marketPage(){
-  const other=view.todo.flatMap(n=>n.products.filter(p=>!marketItem(p)&&guideOf(p)).map(p=>[n,p]));
+  const other=view.todo.flatMap(n=>n.products.filter(p=>!marketItem(p)).map(p=>[n,p]));
+  const emptyNeeds=view.todo.filter(n=>!n.products.length);
   const items=data.market?.items||[];
   const run=data.market?.runs[0];
   return `<section class="card overview">
-  <div class="heading wrap"><h2>武汉 · ${items.length} 款初筛</h2>${more('查价记录','page:sync')}</div>
+  <div class="heading wrap"><h2>武汉 · ${items.length} 款自动比价</h2>${more('查价记录','page:sync')}</div>
   <p>${run?'最近检查 '+stamp(run.finished||run.started)+' · '+esc(run.summary):'等待首次检查'}</p>
-  <small>北京时间 10:00 和 22:00 检查。参考价按单件显示，不能确认运费、安装、辅材或优惠时，不计入到手价。</small>
+  <small>新增的待购型号自动加入，已购或不买的商品停止检查。北京时间 10:00 和 22:00 检查。参考价按单件显示，不能确认运费、安装、辅材或优惠时，不计入到手价。</small>
   <small>“动态页面”表示平台没有在公开网页提供可核对的同款标价，点平台名可在应用中核对。</small></section>
+  ${emptyNeeds.length?`<section class="card"><h2>待补充型号 · ${emptyNeeds.length} 项</h2><p>只记了需求的商品，添加品牌和型号后开始比价。</p>${emptyNeeds.map(n=>btn(esc(n.name)+' · 添加型号','product:'+n.id,'soft','plus')).join(' ')}</section>`:''}
   <div class="marketList">${items.map(i=>{
     const p=getP(i.productId),n=getN(i.needId),q=confirmed(p);
     return `<section class="card candidate"><div class="heading"><div class="inline">${art(n)}
       <div><h2>${esc(n.name)}</h2><small>${esc(n.room)} · 预留${dim(n)}</small></div></div>${more('详情','detail:'+n.id)}</div>
       <h3>${esc(p.brand+' '+p.model)}</h3>
-      <div class="chips">${tag(p.errors.length?'需更换或复核':p.fit==='适配'?'已核对':'待复尺',p.errors.length?'bad':p.fit==='适配'?'ok':'')}${p.w||p.d||p.h?tag(dim(p)):''}</div>
+      <div class="chips">${tag(i.stores.some(s=>s.checked)?'自动比价中':'下轮开始','ok')}${tag(p.errors.length?'需更换或复核':p.fit==='适配'?'已核对':'待复尺',p.errors.length?'bad':p.fit==='适配'?'ok':'')}${p.w||p.d||p.h?tag(dim(p)):''}</div>
       <p>${esc(p.spec)}</p>${guideNotes(p)}
       <div class="marketFoot"><div class="heading wrap"><b>${q?'已核实到手 '+yuan(q.total)+' · '+esc(q.platform):'武汉到手价待核实'}</b>${btn('录报价','quote:'+p.id,'link','plus')}</div>
       ${shopping(n,p)}</div></section>`;
-  }).join('')||empty('暂无跟踪中的待购型号')}</div>${other.length?'<section class="card"><h2>自选商品 · '+other.length+' 款</h2><p>可打开平台核价，以下商品尚未接入定时查价。</p><div class="models">'+other.map(([n,p])=>modelCard(n,p)).join('')+'</div></section>':''}`;
+  }).join('')||empty('暂无跟踪中的待购型号')}</div>${other.length?'<section class="card"><h2>自选商品 · '+other.length+' 款</h2><p>请检查品牌型号或补充国内商品直达链接后再核对。</p><div class="models">'+other.map(([n,p])=>modelCard(n,p)).join('')+'</div></section>':''}`;
 }
 function shopping(n,p){
   const m=marketItem(p);
