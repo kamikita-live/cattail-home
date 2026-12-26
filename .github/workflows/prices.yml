@@ -1,0 +1,63 @@
+name: Cattail price check
+on:
+  workflow_dispatch:
+  schedule:
+    # UTC corresponds to 10:00 and 22:00 in China.
+    - cron: '0 2,14 * * *'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/prices.yml']
+permissions: {}
+concurrency:
+  group: cattail-price-check
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check public prices and verify persistence
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime, json, time, urllib.request, urllib.error
+          endpoint = 'https://and-live-d8g4lkbzue507aba8-1425674124.ap-shanghai.app.tcloudbase.com/cattail/api/daily'
+          class Direct(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+          client = urllib.request.build_opener(Direct)
+          def get():
+              req = urllib.request.Request(endpoint, headers={'Accept':'application/json','Cache-Control':'no-cache'})
+              with client.open(req,timeout=45) as resp:
+                  if resp.status != 200 or resp.headers.get_content_type()!='application/json':
+                      raise ValueError('unexpected response')
+                  data = json.loads(resp.read(128000))
+              now = int(time.time())
+              slot = ((now-7200)//43200)*43200+7200
+              def epoch(value):
+                  return int(datetime.datetime.fromisoformat(value.replace('Z','+00:00')).timestamp())
+              if data.get('app') != 'cattail-home' or epoch(data['slot']) != slot:
+                  raise ValueError('wrong app or slot')
+              if not data.get('finished') or not slot <= epoch(data['finished']) <= now+60:
+                  raise ValueError('slot not finished')
+              totals = {v['store']:(int(v['checked']), int(v['prices'])) for v in data['counts']}
+              if set(totals) != {'京东','淘宝','拼多多'}:
+                  raise ValueError('unexpected channels')
+              return data,totals
+          for attempt in range(3):
+              try:
+                  data,counts=get()
+                  print('HTTP 200 | cattail-home | UTC slot',data['slot'],'finished',data['finished'],'duplicate',data['duplicate'],flush=True)
+                  saved,again=get()
+                  if saved['duplicate'] is not True or saved['finished']!=data['finished'] or counts!=again:
+                      raise ValueError('result not persisted')
+                  print('Stored result confirmed. Channels (checked, prices):',counts)
+                  if sum(t[0] for t in counts.values()) and not sum(t[1] for t in counts.values()):
+                      print('::warning::No public prices available this run')
+                  break
+              except Exception as e:
+                  print('Attempt',attempt+1,type(e).__name__,getattr(e,'code',''))
+                  if attempt==2 or (isinstance(e,urllib.error.HTTPError) and e.code in [401,403,404]):
+                      raise SystemExit('Cloud call or result validation failed')
+                  time.sleep(12)
+          PY
